@@ -25,7 +25,7 @@ function safe(v:any):string|number|boolean{
   if(typeof v==="number"||typeof v==="boolean")return v;
   const s=txt(v); return /^[=+\-@]/.test(s)?"'"+s:s;
 }
-function refs(v:any){return arr(v).map((x)=>typeof x==="string"?x:String(obj(x).canonical_url||obj(x).url||"")).filter(Boolean).join("\n");}
+function refs(v:any){return arr(v).filter(x=>typeof x==="string"||visible(x)).map((x)=>typeof x==="string"?x:String(obj(x).canonical_url||obj(x).url||"")).filter(Boolean).join("\n");}
 function typeLabel(code:any){
   const m:any={industrial_manufacturer:"Fabricante industrial / planta",machine_builder_oem:"Fabricante de maquinaria / OEM",engineering_integrator_epc:"Ingeniería / integrador / EPC",component_manufacturer:"Fabricante de componentes",technology_provider:"Proveedor tecnológico",industrial_distributor:"Distribuidor industrial",industrial_services_maintenance:"Servicios / mantenimiento industrial",logistics_operator:"Operador logístico",technology_research_center:"Centro tecnológico / investigación"};
   const k=txt(code); return m[k]||k.replaceAll("_"," ");
@@ -39,43 +39,168 @@ function addSheet(wb:any,name:string,rows:any[],widths:number[]){
   const clean=rows.map((r)=>Object.fromEntries(Object.entries(r).map(([k,v])=>[k,safe(v)])));
   const ws=clean.length?XLSX.utils.json_to_sheet(clean):XLSX.utils.aoa_to_sheet([["Sin datos"]]);
   ws["!cols"]=widths.map((wch)=>({wch}));
-  XLSX.utils.book_append_sheet(wb,ws,name);
+  if(name!=="Resumen" && clean.length && ws["!ref"])ws["!autofilter"]={ref:ws["!ref"]};
+  if(emptySheet(wb,name))wb.Sheets[name]=ws;
+  else XLSX.utils.book_append_sheet(wb,ws,name);
 }
+function emptySheet(wb:any,name:string){
+  const ws=wb.Sheets[name];
+  return ws?.["!ref"]==="A1" && ws.A1?.v==="Sin datos";
+}
+
+// Only consume the authorized XLSX payload. A private inventory entry must
+// never reappear via a reference from another layer of the same portfolio.
+function visible(row:any){
+  return row && typeof row==="object" && !Array.isArray(row)
+    && (row.visibility==null || ["client","client_visible","public","visible"].includes(row.visibility))
+    && !row.scope_excluded && !row.inventory_only && !row.internal_only
+    && row.client_visible!==false && row.visible_to_client!==false && row.public!==false;
+}
+function clientText(v:any){
+  return typeof v==="string" ? v.trim() : "";
+}
+function clientList(v:any){
+  return Array.isArray(v) ? v.map(clientText).filter(Boolean).join("\n") : clientText(v);
+}
+function companyName(row:any){
+  return clientText(row.company) || clientText(arr(row.companies).find(visible)?.name);
+}
+function clientPortfolio(p:any){
+  const layers=obj(get(p,["portfolio_summary","client_layers"]));
+  const cards=arr(p.opportunities), watch=arr(layers.monitoring_opportunity_context);
+  const history=arr(layers.retained_historical_opportunities);
+  const restricted=new Set([...cards,...watch,...history].filter(x=>!visible(x)).map(x=>x?.opportunity_id).filter(Boolean));
+  const allowed=(x:any)=>visible(x) && !restricted.has(x.opportunity_id);
+  const byId=new Map(cards.filter(x=>allowed(x)&&x.opportunity_id).map(x=>[x.opportunity_id,x]));
+  const contextIds=new Set([...watch,...history].map(x=>x?.opportunity_id).filter(Boolean));
+  const context=(rows:any[])=>rows.filter(allowed).map(x=>byId.get(x.opportunity_id) || x);
+  const formal=cards.filter(x=>allowed(x) && !contextIds.has(x.opportunity_id)
+    && x.current_commercial_opportunity!==false && ["qualified","active"].includes(x.stage));
+  const ranked=arr(layers.signal_opportunities).filter(x=>allowed(x)&&x.current_commercial_opportunity!==false);
+  // An older approved projection copied its formal rows into signal_opportunities
+  // for the original exporter. An ordinal assigned by that adapter is not a score.
+  const adapted=ranked.length>0 && ranked.length===formal.length
+    && get(p,["executive_summary","counts","signal_opportunities"])===0
+    && ranked.every((x,i)=>x.rank===i+1 && x.title===formal[i].title && x.company===formal[i].company
+      && !x.opportunity_rank_score && !x.signal_score);
+  return {
+    ranked:adapted?[]:ranked, formal, watch:context(watch), history:context(history),
+    signals:arr(p.signals).filter(x=>visible(x)&&clientText(x.title)&&!["rejected","discarded"].includes(x.status)),
+    reviews:arr(layers.candidate_reviews).filter(x=>allowed(x)&&clientText(x.company)),
+    pending:arr(layers.pending_opportunities).filter(x=>allowed(x)&&clientText(x.company)),
+    prospects:arr(layers.prospecting_opportunities).filter(x=>allowed(x)&&clientText(x.company)),
+  };
+}
+function addCommercialSheets(wb:any, data:ReturnType<typeof clientPortfolio>){
+  const {formal,watch,history,signals,reviews,pending,prospects}=data;
+  const counts=[
+    ["Oportunidades formales conocidas",formal.length],["En seguimiento",watch.length],
+    ["Antecedentes históricos",history.length],["Señales conservadas",signals.length],
+    ["Revisiones comerciales",reviews.length],["Empresas pendientes de revisión",pending.length],
+    ["Prospección",prospects.length],
+    ["Interpretación","La cartera conserva antecedentes. Las señales y la prioridad de prospección orientan la revisión comercial. Por sí solas no acreditan revalidación, presupuesto ni una compra abierta."],
+  ];
+  const summary=wb.Sheets.Resumen;
+  // The native renderer's original "Oportunidades" count is the ranked list.
+  for(const key of Object.keys(summary)){
+    if(/^A\d+$/.test(key) && summary[key].v==="Oportunidades")summary[key].v="Oportunidades por señales";
+  }
+  XLSX.utils.sheet_add_aoa(summary,counts,{origin:-1});
+  if(summary["!autofilter"])summary["!autofilter"]={ref:summary["!ref"]};
+
+  if(prospects.length) addSheet(wb,"Prospección",prospects.map(x=>({
+    Empresa:clientText(x.company),Título:clientText(x.title),"Prioridad de prospección":clientText(x.priority),
+    "Confianza territorial":clientText(x.territorial_confidence),"Estado comercial":clientText(x.commercial_status),
+    "N.º señales":Number.isInteger(x.signal_count)&&x.signal_count>=0?x.signal_count:"",
+    "Puntuación sobre 100":Number.isFinite(x.score)&&x.score>=0&&x.score<=100?x.score:"",
+    "Qué comprobar":clientText(x.next_check),
+    "Fecha de referencia":clientText(x.signal_date).slice(0,10),"Tipo de fecha":clientText(x.date_basis),
+    "Fuente":/^https?:\/\/[a-z0-9.-]+(\/|$)/i.test(clientText(x.source_url))?clientText(x.source_url):"",
+  })),[32,62,24,32,36,14,22,78,18,18,72]);
+
+  const evidence:any[]=[];
+  function group(sheet:string,label:string,rows:any[]){
+    if(!rows.length)return;
+    const records=rows.map(x=>{
+      const company=companyName(x), title=clientText(x.title);
+      const facts=arr(x.evidence_bundle).filter(e=>visible(e)&&visible(e.source_item)
+        && (e.review_status==="approved" || (e.review_status==null && !x.opportunity_id))
+        && clientText(e.claim) && /^https?:\/\//i.test(clientText(e.source_item.canonical_url)));
+      for(const e of facts)evidence.push({
+        Empresa:company,Grupo:label,Oportunidad:title,Hecho:clientText(e.claim),
+        Documento:clientText(e.source_item.title),URL:clientText(e.source_item.canonical_url),
+        Publicación:clientText(e.source_item.published_at).slice(0,10),
+      });
+      return {Empresa:company,Grupo:label,"Prioridad registrada":clientText(x.priority),
+        Oportunidad:title,"Hecho documentado":clientText(x.summary_neutral),
+        "Necesidades probables":clientList(x.probable_needs),Cautelas:clientList(x.risks),Evidencias:facts.length};
+    });
+    addSheet(wb,sheet,records,[32,28,21,65,75,60,78,15]);
+  }
+  const hasRanking=wb.Sheets.Oportunidades && !emptySheet(wb,"Oportunidades");
+  group(hasRanking?"Cartera formal":"Oportunidades","Formal conocida",formal);
+  group("Seguimiento","En seguimiento",watch);
+  group("Antecedentes","Histórica pendiente de revalidación",history);
+  if(evidence.length)addSheet(wb,"Evidencias",evidence,[32,28,60,85,58,72,16]);
+  if(reviews.length)addSheet(wb,"Revisión comercial",reviews.map(x=>({
+    Empresa:clientText(x.company),"Estado comercial":clientText(x.commercial_status),
+    "Revisión de señales":clientText(x.review_status),"Señal principal":clientText(x.primary_signal),
+    "Información pendiente":clientText(x.evidence_gap),"Qué comprobar":clientText(x.next_check),
+  })),[32,34,36,72,62,78]);
+  if(pending.length)addSheet(wb,"Pendientes de revisión",pending.map(x=>({Empresa:clientText(x.company)})),[42]);
+  const hasSignalRows=wb.Sheets.Señales && !emptySheet(wb,"Señales");
+  if(signals.length)addSheet(wb,hasSignalRows?"Señales conservadas":"Señales",signals.map(x=>({
+    "Señal documental":clientText(x.title),
+    Estado:x.status==="verified"?"Verificada":x.status==="raw"?"Sin verificar":"Pendiente de verificación",
+    "Fecha del hecho":clientText(x.happened_at).slice(0,10),Publicación:clientText(x.published_at).slice(0,10),
+  })),[85,30,18,18]);
+}
+// SheetJS registers custom date formats process-wide. A previous native
+// workbook must not change the bytes of a subsequent client projection.
+const exportFormats={...XLSX.SSF.get_table()};
 function workbook(envelope:any){
   const p=obj(envelope.payload), ref=txt(envelope.report_reference), asOf=txt(envelope.as_of);
+  const layers=obj(get(p,["portfolio_summary","client_layers"]));
   if(obj(obj(p.metadata).research_engine).extension_version==="RE1.0.0") {
     const approval=obj(obj(obj(p.metadata).research_engine).approval);
     if(approval.native_release_accepted!==true||approval.production_publication_authorized!==true)
       throw new Error("native_research_engine_acceptance_required");
-    const bytes=workbookFromApprovedJson(XLSX,p);
+    // Older accepted native reports keep their exact approved rendering.
+    const append=Array.isArray(layers.prospecting_opportunities)
+      ? (wb:any)=>addCommercialSheets(wb,clientPortfolio(p)) : undefined;
+    const bytes=workbookFromApprovedJson(XLSX,p,append);
     return bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
   }
-  const opps=arr(get(p,["portfolio_summary","client_layers","signal_opportunities"]));
-  const profiles=arr(get(p,["section_narratives","company_profiles_v1","items"]));
-  const universe=arr(get(p,["portfolio_summary","client_layers","company_universe"]));
-  const ecosystem=arr(p.ecosystem), sources=arr(p.source_index), executive=obj(p.executive_summary), scope=obj(p.scope);
+  const portfolio=clientPortfolio(p), opps=portfolio.ranked;
+  const profiles=arr(get(p,["section_narratives","company_profiles_v1","items"])).filter(visible);
+  const universe=arr(layers.company_universe).filter(visible);
+  const ecosystem=arr(p.ecosystem).filter(visible), sources=arr(p.source_index).filter(visible);
+  const executive=obj(p.executive_summary), scope=obj(p.scope);
+  const geography=arr(scope.geographies).map(x=>[x?.municipality,x?.province,x?.country].map(clientText).filter(Boolean).join(", ")||txt(x)).filter(Boolean).join(" · ");
   const byId=new Map(),byName=new Map();
   for(const raw of profiles){const q=obj(raw); if(q.company_id)byId.set(String(q.company_id),q); if(q.name)byName.set(String(q.name).toLocaleLowerCase("es"),q);}
   const prof=(op:any)=>byId.get(String(op.company_id||""))||byName.get(txt(op.company).toLocaleLowerCase("es"))||{};
   const wb=XLSX.utils.book_new();
+  wb.SSF={...exportFormats};
   wb.Props={Title:"InduRadar "+ref,Subject:"Informe de señales y oportunidades industriales",Author:"InduRadar",Company:"InduRadar",Comments:"Proyección determinista del Report JSON aprobado. No realiza investigación.",CreatedDate:new Date("2000-01-01T00:00:00Z"),ModifiedDate:new Date("2000-01-01T00:00:00Z")};
   addSheet(wb,"Resumen",[
     {Campo:"Referencia",Valor:ref},{Campo:"Fecha de corte",Valor:asOf},{Campo:"Título",Valor:txt(obj(p.metadata).report_title||scope.title)},
-    {Campo:"Objetivo",Valor:txt(scope.research_objective)},{Campo:"Oferta",Valor:txt(scope.offer)},{Campo:"Geografía",Valor:txt(scope.geographies)},
-    {Campo:"Sectores",Valor:txt(scope.sectors)},{Campo:"Oportunidades visibles",Valor:opps.length},{Campo:"Universo empresarial",Valor:universe.length||profiles.length},
+    {Campo:"Objetivo",Valor:txt(scope.research_objective)},{Campo:"Oferta",Valor:txt(scope.offer)},{Campo:"Geografía",Valor:geography||txt(scope.geographies)},
+    {Campo:"Sectores",Valor:txt(scope.sectors)},{Campo:"Oportunidades por señales",Valor:opps.length},{Campo:"Universo empresarial",Valor:universe.length||profiles.length},
     {Campo:"Fuentes",Valor:sources.length},{Campo:"Conclusión ejecutiva",Valor:txt(executive.conclusion||executive.summary||executive.main_conclusion)},
-    {Campo:"Opportunity Rank",Valor:"0–100, dominado por la señal principal; convergencia adicional decreciente."},
-    {Campo:"Temperature",Valor:"Hot = actuar ahora; Warm = ventana próxima; Cold = distante o sin urgencia inmediata."},
-    {Campo:"Inventario",Valor:txt(envelope.inventory_hash)}
-  ],[30,95]);
-  addSheet(wb,"Oportunidades",opps.map((raw)=>{
-    const op=obj(raw),q=prof(op),loc=obj(q.primary_location),s=obj(arr(op.signals)[0]),ed=obj(op.editorial);
+    ...(opps.length?[
+      {Campo:"Opportunity Rank",Valor:"0–100, dominado por la señal principal, con aportación decreciente de señales adicionales."},
+      {Campo:"Temperature",Valor:"Hot indica mayor urgencia relativa, Warm una ventana próxima y Cold un horizonte distante."},
+    ]:[]),
+  ],[40,95]);
+  if(opps.length||!portfolio.formal.length)addSheet(wb,"Oportunidades",opps.map((raw)=>{
+    const op=obj(raw),q=prof(op),loc=obj(q.primary_location),s=obj(arr(op.signals).find(visible)),ed=obj(op.editorial);
     return {Orden:Number(op.rank||0)||"","Opportunity Rank":Number(op.opportunity_rank_score||op.signal_score||0)||"",Temperature:txt(op.temperature),"Signal Strength":Number(op.signal_strength||s.signal_strength||0)||"",Earliness:Number(op.earliness||s.earliness||0)||"",Empresa:txt(op.company),"Razón social":txt(q.legal_name),"CIF/NIF":txt(q.tax_id),Tipo:typeLabel(op.company_type||q.company_type_code),Provincia:txt(op.province||loc.province),Población:txt(op.municipality||loc.municipality),País:txt(op.country||loc.country),Web:txt(q.website||op.website),"N.º señales":Number(op.signal_count||arr(op.signals).length),"Señal principal":txt(s.title),"Tipo señal principal":signalLabel(s.signal_type),"Razón del ranking":txt(op.ranking_reason),"Por qué ahora":txt(ed.why_now),"Necesidad probable":txt(ed.probable_need),"Siguiente acción":txt(ed.next_action||op.next_action),"Rol objetivo":txt(op.target_role),Fuentes:refs(op.source_refs)};
   }),[8,16,12,15,12,30,32,15,25,18,18,15,30,10,42,26,72,58,58,58,32,70]);
   const signalRows:any[]=[];
-  for(const raw of opps){const op=obj(raw); for(const sr of arr(op.signals)){const s=obj(sr),c=obj(obj(s.signal_rank_profile).components); signalRows.push({Empresa:txt(op.company),"Opportunity Rank":Number(op.opportunity_rank_score||op.signal_score||0)||"",Temperature:txt(s.temperature),"Signal Strength":Number(s.signal_strength||0)||"",Earliness:Number(s.earliness||0)||"","Tipo de señal":signalLabel(s.signal_type),Señal:txt(s.title),Resumen:txt(s.summary),Fecha:txt(s.signal_at).slice(0,10),Materialidad:Number(c.materiality_scale||0)||"",Autoridad:Number(c.authority_quality||0)||"",Independencia:Number(c.independence_corroboration||0)||"",Concreción:Number(c.concreteness||0)||"","Valor incremental":Number(c.incremental_value||0)||"",Fuentes:refs(s.source_refs)});}}
-  addSheet(wb,"Señales",signalRows,[30,16,12,15,12,28,55,75,13,13,13,15,13,18,75]);
-  const uById=new Map(); for(const raw of universe){const u=obj(raw);if(u.company_id)uById.set(String(u.company_id),u);}
+  for(const raw of opps){const op=obj(raw); for(const sr of arr(op.signals).filter(visible)){const s=obj(sr),c=obj(obj(s.signal_rank_profile).components); signalRows.push({Empresa:txt(op.company),"Opportunity Rank":Number(op.opportunity_rank_score||op.signal_score||0)||"",Temperature:txt(s.temperature),"Signal Strength":Number(s.signal_strength||0)||"",Earliness:Number(s.earliness||0)||"","Tipo de señal":signalLabel(s.signal_type),Señal:txt(s.title),Resumen:txt(s.summary),Fecha:txt(s.signal_at).slice(0,10),Materialidad:Number(c.materiality_scale||0)||"",Autoridad:Number(c.authority_quality||0)||"",Independencia:Number(c.independence_corroboration||0)||"",Concreción:Number(c.concreteness||0)||"","Valor incremental":Number(c.incremental_value||0)||"",Fuentes:refs(s.source_refs)});}}
+  if(signalRows.length||!portfolio.signals.length)addSheet(wb,"Señales",signalRows,[30,16,12,15,12,28,55,75,13,13,13,15,13,18,75]);
+  addCommercialSheets(wb,portfolio);
   const universeRows=(universe.length?universe:profiles).map((raw)=>{const u=obj(raw),q=byId.get(String(u.company_id||""))||byName.get(txt(u.company||u.name).toLocaleLowerCase("es"))||u,loc=obj(q.primary_location);return {Empresa:txt(q.name||u.company||u.name),"Razón social":txt(q.legal_name||u.legal_name),"CIF/NIF":txt(q.tax_id||u.tax_id),Tipo:typeLabel(q.company_type_code||u.company_type),Actividad:txt(q.activity_summary||u.activity),Provincia:txt(loc.province||u.province),Población:txt(loc.municipality||u.municipality),País:txt(loc.country||u.country),Web:txt(q.website||u.website),"Familias de producto":txt(q.product_family||u.product_family),"Áreas de aplicación":txt(q.application_area||u.application_area),Servicios:txt(q.service||u.service),Capacidades:txt(q.capability||u.capability),Estado:txt(u.research_status||u.review_status||u.status)};});
   addSheet(wb,"Universo",universeRows,[30,32,15,28,65,18,18,15,30,48,48,48,48,28]);
   addSheet(wb,"Ecosistema",ecosystem.map((raw)=>{const e=obj(raw);return {Actor:txt(e.actor||e.company||e.name||e.title),Rol:txt(e.role||e.type||e.classification||e.actor_role),Relevancia:txt(e.commercial_relevance||e.relevance||e.summary||e.rationale),Relación:txt(e.relationship||e.relation||e.relationship_to_opportunity||e.project_role),Trigger:txt(e.trigger||e.current_trigger||e.signal),Fuentes:refs(e.source_refs)};}),[32,26,62,52,48,70]);

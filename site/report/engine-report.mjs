@@ -71,7 +71,7 @@ export function reportRows(report) {
   };
 }
 
-export function workbookFromApprovedJson(XLSX, report) {
+export function workbookFromApprovedJson(XLSX, report, appendClientSheets = undefined) {
   const engine=engineMetadata(report);
   if (engine.approval?.status !== 'approved') throw new Error('El JSON debe estar aprobado; un parcial conserva su estado');
   const wb = XLSX.utils.book_new();
@@ -94,6 +94,7 @@ export function workbookFromApprovedJson(XLSX, report) {
     }
     XLSX.utils.book_append_sheet(wb, ws, name);
   }
+  if (appendClientSheets) appendClientSheets(wb);
   return XLSX.write(wb,{type:'buffer',bookType:'xlsx',compression:true,bookSST:false});
 }
 
