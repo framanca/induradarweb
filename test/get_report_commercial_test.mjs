@@ -43,6 +43,25 @@ function prospect(){
   return {company:'Ejemplo',title:'Comprobar alcance',priority:'Alta',territorial_confidence:'Por confirmar',
     commercial_status:'En estudio',signal_count:2,score:86,next_check:'Identificar sede.'};
 }
+function unified(p=limited()){
+  const layers=p.portfolio_summary.client_layers;
+  const a={url:'https://example.org/public',title:'Nota industrial',claim:'La empresa amplía su planta.',published_at:'2025-11-06T09:00:00Z'};
+  const b={url:'https://example.org/news',title:'Revista',claim:'Se anuncia una línea de acabado.'};
+  p.source_index=[...p.source_index||[],{url:a.url,approved:true,title:a.title},
+    {canonical_url:b.url,approved:true,title:b.title}];
+  const line={title:'Ampliación',basis:'Señales verificadas',hypothesis:'Posible necesidad de sensores.',
+    next_check:'Verificar el alcance.',signal_count:2,sources:[a,b]};
+  const second={...line,title:'Mantenimiento',basis:'Cartera conocida',signal_count:1,
+    hypothesis:'Estudiar repuestos.',sources:[a]};
+  const company={company:'Ejemplo',title:'Automatización',priority:'Alta',score:83,maturity:'Pendiente de revisión',
+    evidence_level:'Evidencia documental',territorial_confidence:'Por confirmar',signal_count:3,
+    next_check:'Confirmar prescripción.',hypothesis:'Contrastar necesidades de control.',formal_count:1,
+    lines:[line,second]};
+  layers.commercial_opportunities=[company,{...company,company:'Otra',priority:'Seguimiento',score:0,formal_count:0,
+    signal_count:0,lines:[{...line,title:'Ampliación',basis:'Indicio pendiente',signal_count:0,sources:[b]}]}];
+  layers.company_universe.push({company:'Otra',sites:[],source_refs:[],request_fit:{status:'pending'}});
+  return p;
+}
 function nativeReport(){
   return JSON.parse(readFileSync(new URL('./fixtures/research-engine-approved.json',import.meta.url),'utf8'));
 }
@@ -207,4 +226,120 @@ test('new approved RE1 keeps native sheets and supplements the public portfolio 
   assert.equal(w['Revisión comercial'].length,1);
   assert.equal(w['Señales conservadas'].length,p.signals.length);
   assert.doesNotMatch(JSON.stringify(w),/PRIVATE/);
+});
+
+test('one commercial row per account with separate source-backed matters, a formal detail and no duplicated list',()=>{
+  const p=unified();
+  p.portfolio_summary.client_layers.prospecting_opportunities=[{...prospect(),company:'OBSOLETE'}];
+  const before=structuredClone(p);
+  const w=sheets(p), counts=Object.fromEntries(w.Resumen.map(x=>[x.Campo,x.Valor]));
+  assert.deepEqual(p,before);
+  assert.deepEqual(Object.keys(w).slice(0,4),['Resumen','Oportunidades','Asuntos','Evidencias']);
+  assert.equal(counts['Oportunidades (empresas)'],2);
+  assert.equal(counts['Asuntos comerciales'],3);
+  assert.equal(counts['Fuentes distintas en los asuntos'],2);
+  assert.equal(counts['Oportunidades formales conocidas'],1);
+  assert.ok(!('Oportunidades por señales' in counts) && !('Prospección' in counts));
+  assert.ok(!w.Prospección);
+  assert.doesNotMatch(JSON.stringify(w),/OBSOLETE/);
+  assert.deepEqual(w.Oportunidades.map(x=>x.Empresa),['Ejemplo','Otra']);
+  assert.equal(w.Oportunidades[0]['Formales conocidas'],1);
+  assert.equal(w.Oportunidades[0]['Fuentes distintas'],2);
+  assert.equal(w.Oportunidades[0].Asuntos,2);
+  assert.equal(w.Oportunidades[0]['Madurez comercial'],'Pendiente de revisión');
+  assert.equal(w.Oportunidades[0]['Nivel de evidencia'],'Evidencia documental');
+  assert.equal(w.Oportunidades[1]['Puntuación sobre 100'],0);
+  assert.equal(w.Oportunidades[1]['N.º señales'],0);
+  assert.equal(w.Oportunidades[1]['Formales conocidas'],0);
+  assert.equal(w.Asuntos[2].Base,'Indicio pendiente');
+  assert.deepEqual(w.Asuntos.map(t=>t['N.º asunto']),['1.1','1.2','2.1']);
+  assert.equal(w.Evidencias.length,4);
+  assert.deepEqual(w.Evidencias.map(e=>e['N.º asunto']),['1.1','1.1','1.2','2.1']);
+  for(const fact of w.Evidencias){
+    const topic=w.Asuntos.find(t=>t['N.º asunto']===fact['N.º asunto']);
+    for(const k of ['Asunto','Empresa','Base','Hipótesis comercial'])assert.equal(fact[k],topic[k]);
+  }
+  assert.equal(w.Evidencias[0].Publicación,'2025-11-06');
+  assert.equal(w.Evidencias[1]['Afirmación de la fuente'],'Se anuncia una línea de acabado.');
+  assert.equal(w['Cartera formal'][0].Empresa,'Ejemplo');
+  assert.equal(w['Evidencias de cartera'].length,1);
+  assert.equal(w.Seguimiento.length,1);
+  assert.equal(w.Antecedentes.length,1);
+  const book=XLSX.read(exportBytes(p),{type:'buffer'});
+  for(const tab of ['Oportunidades','Asuntos','Evidencias','Cartera formal']){
+    assert.equal(book.Sheets[tab]['!autofilter'].ref,book.Sheets[tab]['!ref']);
+  }
+  assert.equal(book.Sheets.Evidencias.H2.l.Target,'https://example.org/public');
+  assert.equal(book.Sheets.Evidencias.H3.l.Target,'https://example.org/news');
+});
+
+test('new evidence requires visible exact URL approval and cannot disclose raw or rejected fields',()=>{
+  const p=unified(), [account]=p.portfolio_summary.client_layers.commercial_opportunities;
+  const [line]=account.lines;
+  const secrets=[
+    {url:'https://example.org/unapproved',approved:false},
+    {url:'https://example.org/no-approval'},
+    {url:'https://example.org/restricted',approved:true,visibility:'inventory_only'},
+    {url:'https://example.org/internal',approved:true,public:false},
+    {url:'https://user:password@example.org/document',approved:true},
+    {url:'file:///tmp/PRIVATE',approved:true},
+    {url:'javascript:alert(1)',approved:true},
+  ];
+  p.source_index.push(...secrets.map(x=>({...x,title:'PRIVATE'})));
+  p.ecosystem=[{actor:'Actor',source_refs:secrets.map(x=>x.url)}];
+  p.opportunities[0].evidence_bundle.push({claim:'PRIVATE',source_item:{canonical_url:secrets[0].url}});
+  line.sources.push(...secrets.map(x=>({url:x.url,claim:'PRIVATE'})),
+    {url:'https://example.org/public?new=true',claim:'PRIVATE'},
+    {url:'https://example.org/public',claim:'PRIVATE',review_status:'rejected'},
+    {url:'https://example.org/public',claim:'PRIVATE',scope_excluded:true});
+  account.lines.push({...line,scope_excluded:true,title:'PRIVATE'});
+  p.portfolio_summary.client_layers.commercial_opportunities.push({visibility:'inventory_only',company:'PRIVATE'});
+  account.owner_account_id='PRIVATE';
+  account.hypothesis='=A1+A2';
+  line.next_check='@mention';
+  line.sources[0].claim='+SUM(1,2)';
+  const w=sheets(p);
+  assert.equal(w.Oportunidades.length,2);
+  assert.equal(w.Asuntos.length,3);
+  assert.equal(w.Evidencias.length,4);
+  assert.equal(w.Fuentes.length,2);
+  assert.equal(w['Evidencias de cartera'].length,1);
+  assert.doesNotMatch(JSON.stringify(w),/PRIVATE|password|javascript:|example\.org\/unapproved/);
+  assert.equal(w.Oportunidades[0]['Hipótesis comercial'],"'=A1+A2");
+  assert.equal(w.Asuntos[0]['Qué comprobar'],"'@mention");
+  assert.equal(w.Evidencias[0]['Afirmación de la fuente'],"'+SUM(1,2)");
+});
+
+test('rejects a visible commercial matter without an approved source and a visible account without matters',()=>{
+  const p=unified();
+  const account=p.portfolio_summary.client_layers.commercial_opportunities[0];
+  account.lines[1].sources=[{url:'https://example.org/public/',approved:true}];
+  assert.throws(()=>exportBytes(p),/commercial_line_requires_approved_source/);
+  account.lines=[];
+  assert.throws(()=>exportBytes(p),/commercial_account_requires_visible_lines/);
+});
+
+test('an explicitly empty new list cannot fall back to a legacy prospect or count a formal card twice',()=>{
+  const p=unified();
+  p.portfolio_summary.client_layers.commercial_opportunities=[];
+  p.portfolio_summary.client_layers.prospecting_opportunities=[prospect()];
+  const w=sheets(p);
+  assert.equal(w.Oportunidades.length,0);
+  assert.ok(!w.Prospección);
+  assert.equal(w['Cartera formal'].length,1);
+  assert.equal(w.Resumen.find(x=>x.Campo==='Oportunidades (empresas)').Valor,0);
+});
+
+test('native approval still applies to the unified view and preserves its genuine ranking as detail',()=>{
+  const p=unified(nativeReport());
+  assert.throws(()=>exportBytes(p),/native_research_engine_acceptance_required/);
+  approve(p);
+  const w=sheets(p);
+  assert.deepEqual(w.Oportunidades.map(x=>x.Empresa),['Ejemplo','Otra']);
+  assert.equal(w['Ranking por señales'].length,p.portfolio_summary.client_layers.signal_opportunities.length);
+  assert.equal(w.Resumen.find(x=>x.Campo==='Oportunidades (empresas)').Valor,2);
+  assert.ok(!w.Prospección);
+  assert.equal(w.Evidencias.length,4);
+  p.metadata.research_engine.approval.status='candidate';
+  assert.throws(()=>exportBytes(p),/aprobado/);
 });

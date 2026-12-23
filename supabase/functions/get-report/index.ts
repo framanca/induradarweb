@@ -65,12 +65,103 @@ function clientList(v:any){
 function companyName(row:any){
   return clientText(row.company) || clientText(arr(row.companies).find(visible)?.name);
 }
+function publicUrl(value:any):boolean{
+  return typeof value==="string" && /^https?:\/\/[a-z0-9.-]+(:\d+)?(\/|$)/i.test(value)
+    && !/[\s\x00-\x1f\x7f\\]/.test(value);
+}
+function approvedIndex(p:any){
+  const urls=new Set<string>();
+  const sources=arr(p.source_index).filter(x=>visible(x)&&x.approved===true&&x.document_reviewed!==false
+    && (publicUrl(x.url)||publicUrl(x.canonical_url)));
+  for(const x of sources){
+    for(const url of [x.url,x.canonical_url])if(publicUrl(url))urls.add(url);
+  }
+  return {urls,sources};
+}
+// Apply the same approved URL set to the older reference columns of new
+// editions, without editing the sealed payload or changing legacy workbooks.
+function commercialProjection(p:any){
+  const {urls,sources}=approvedIndex(p);
+  const layers=p.portfolio_summary.client_layers;
+  const references=(x:any)=>arr(x.source_refs).filter(r=>typeof r==="string"?urls.has(r)
+    :visible(r)&&r.approved!==false&&urls.has(r.url||r.canonical_url))
+    .map(r=>typeof r==="string"?{url:r}:{url:r.url||r.canonical_url});
+  const withReferences=(x:any)=>({...x,source_refs:references(x)});
+  return {
+    ...p,
+    source_index:sources.map(x=>({...x,url:urls.has(x.url)?x.url:x.canonical_url,
+      canonical_url:urls.has(x.canonical_url)?x.canonical_url:x.url})),
+    ecosystem:arr(p.ecosystem).filter(visible).map(withReferences),
+    portfolio_summary:{...p.portfolio_summary,client_layers:{
+      ...layers,
+      company_universe:arr(layers.company_universe).filter(visible).map(withReferences),
+      signal_opportunities:arr(layers.signal_opportunities).filter(visible).map(x=>({
+        ...withReferences(x),signals:arr(x.signals).filter(visible).map(withReferences),
+      })),
+    }},
+  };
+}
+function countValue(v:any){
+  return Number.isSafeInteger(v) && v>=0?v:"";
+}
+function commercialRows(p:any, rows:any[], allowed:(x:any)=>boolean){
+  const index=approvedIndex(p);
+  const accounts:any[]=[], topics:any[]=[], evidence:any[]=[];
+  const cited=new Set<string>();
+  // The account order and all assessments come from the approved client view.
+  // Only spreadsheet ordinals are generated here. No ledger keys are exported.
+  for(const row of rows){
+    if(!allowed(row))continue;
+    const company=clientText(row.company), order=accounts.length+1;
+    const accountUrls=new Set<string>();
+    let lines=0;
+    for(const line of arr(row.lines)){
+      if(!allowed(line))continue;
+      const title=clientText(line.title), basis=clientText(line.basis);
+      const hypothesis=clientText(line.hypothesis);
+      const sources=arr(line.sources).filter(x=>allowed(x)&&x.approved!==false
+        && (x.review_status==null||x.review_status==="approved") && index.urls.has(x.url));
+      if(!company||!title||!sources.length)throw new Error("commercial_line_requires_approved_source");
+      const key=order+"."+(++lines);
+      const urls=new Set<string>();
+      for(const src of sources){
+        urls.add(src.url);
+        accountUrls.add(src.url);
+        cited.add(src.url);
+        evidence.push({
+          Empresa:company,"N.º asunto":key,Asunto:title,Base:basis,
+          "Afirmación de la fuente":clientText(src.claim),Documento:clientText(src.title),
+          Publicación:clientText(src.published_at).slice(0,10),URL:src.url,
+          "Hipótesis comercial":hypothesis,
+        });
+      }
+      topics.push({
+        Empresa:company,"N.º asunto":key,Asunto:title,Base:basis,
+        "Hipótesis comercial":hypothesis,"Qué comprobar":clientText(line.next_check),
+        "N.º señales":countValue(line.signal_count),"Fuentes distintas":urls.size,
+      });
+    }
+    if(!lines)throw new Error("commercial_account_requires_visible_lines");
+    accounts.push({
+      Orden:order,Empresa:company,Prioridad:clientText(row.priority),
+      "Puntuación sobre 100":Number.isFinite(row.score)&&row.score>=0&&row.score<=100?row.score:"",
+      "Madurez comercial":clientText(row.maturity),"Nivel de evidencia":clientText(row.evidence_level),
+      "Confianza territorial":clientText(row.territorial_confidence),Oportunidad:clientText(row.title),
+      "Hipótesis comercial":clientText(row.hypothesis),"Qué comprobar":clientText(row.next_check),
+      Asuntos:lines,"N.º señales":countValue(row.signal_count),"Fuentes distintas":accountUrls.size,
+      "Formales conocidas":countValue(row.formal_count),
+    });
+  }
+  return {accounts,topics,evidence,cited,index};
+}
 function clientPortfolio(p:any){
   const layers=obj(get(p,["portfolio_summary","client_layers"]));
   const cards=arr(p.opportunities), watch=arr(layers.monitoring_opportunity_context);
   const history=arr(layers.retained_historical_opportunities);
   const restricted=new Set([...cards,...watch,...history].filter(x=>!visible(x)).map(x=>x?.opportunity_id).filter(Boolean));
   const allowed=(x:any)=>visible(x) && !restricted.has(x.opportunity_id);
+  const commercial=Array.isArray(layers.commercial_opportunities)
+    ? commercialRows(p,layers.commercial_opportunities,allowed) : null;
   const byId=new Map(cards.filter(x=>allowed(x)&&x.opportunity_id).map(x=>[x.opportunity_id,x]));
   const contextIds=new Set([...watch,...history].map(x=>x?.opportunity_id).filter(Boolean));
   const context=(rows:any[])=>rows.filter(allowed).map(x=>byId.get(x.opportunity_id) || x);
@@ -84,6 +175,7 @@ function clientPortfolio(p:any){
     && ranked.every((x,i)=>x.rank===i+1 && x.title===formal[i].title && x.company===formal[i].company
       && !x.opportunity_rank_score && !x.signal_score);
   return {
+    commercial,
     ranked:adapted?[]:ranked, formal, watch:context(watch), history:context(history),
     signals:arr(p.signals).filter(x=>visible(x)&&clientText(x.title)&&!["rejected","discarded"].includes(x.status)),
     reviews:arr(layers.candidate_reviews).filter(x=>allowed(x)&&clientText(x.company)),
@@ -91,24 +183,57 @@ function clientPortfolio(p:any){
     prospects:arr(layers.prospecting_opportunities).filter(x=>allowed(x)&&clientText(x.company)),
   };
 }
+function addAccountSheets(wb:any, commercial:ReturnType<typeof commercialRows>){
+  const {accounts,topics,evidence}=commercial;
+  // Preserve a separate signal ranking, if any, without competing for the
+  // main tab. This also handles the placeholder supplied by the RE1 renderer.
+  if(wb.Sheets.Oportunidades){
+    const original=wb.Sheets.Oportunidades;
+    const hasRanking=!emptySheet(wb,"Oportunidades");
+    delete wb.Sheets.Oportunidades;
+    wb.SheetNames.splice(wb.SheetNames.indexOf("Oportunidades"),1);
+    if(hasRanking)XLSX.utils.book_append_sheet(wb,original,"Ranking por señales");
+  }
+  addSheet(wb,"Oportunidades",accounts,[9,34,18,24,44,40,44,60,70,72,13,16,20,22]);
+  addSheet(wb,"Asuntos",topics,[34,15,62,32,70,72,16,20]);
+  addSheet(wb,"Evidencias",evidence,[34,15,62,32,76,58,18,74,68]);
+  evidence.forEach((row,i)=>{
+    XLSX.utils.cell_set_hyperlink(wb.Sheets.Evidencias["H"+(i+2)],row.URL,"Abrir la fuente pública");
+  });
+  const first=["Resumen","Oportunidades","Asuntos","Evidencias"];
+  wb.SheetNames=[...first,...wb.SheetNames.filter((name:string)=>!first.includes(name))];
+}
 function addCommercialSheets(wb:any, data:ReturnType<typeof clientPortfolio>){
-  const {formal,watch,history,signals,reviews,pending,prospects}=data;
+  const {formal,watch,history,signals,reviews,pending,prospects,commercial}=data;
+  if(commercial)addAccountSheets(wb,commercial);
   const counts=[
+    ...(commercial?[
+      ["Asuntos comerciales",commercial.topics.length],
+      ["Fuentes distintas en los asuntos",commercial.cited.size],
+      ["Cómo leer la cartera","Cada empresa figura una vez en Oportunidades. Filtra Asuntos y Evidencias por empresa y número de asunto para contrastar cada hipótesis."],
+      ["Interpretación","La prioridad orienta la revisión comercial. La puntuación y las hipótesis no confirman una compra. Las fichas formales son detalle de cartera y no se suman al total de empresas."],
+    ]:[]),
     ["Oportunidades formales conocidas",formal.length],["En seguimiento",watch.length],
     ["Antecedentes históricos",history.length],["Señales conservadas",signals.length],
     ["Revisiones comerciales",reviews.length],["Empresas pendientes de revisión",pending.length],
-    ["Prospección",prospects.length],
-    ["Interpretación","La cartera conserva antecedentes. Las señales y la prioridad de prospección orientan la revisión comercial. Por sí solas no acreditan revalidación, presupuesto ni una compra abierta."],
+    ...(!commercial?[
+      ["Prospección",prospects.length],
+      ["Interpretación","La cartera conserva antecedentes. Las señales y la prioridad de prospección orientan la revisión comercial. Por sí solas no acreditan revalidación, presupuesto ni una compra abierta."],
+    ]:[]),
   ];
   const summary=wb.Sheets.Resumen;
   // The native renderer's original "Oportunidades" count is the ranked list.
   for(const key of Object.keys(summary)){
-    if(/^A\d+$/.test(key) && summary[key].v==="Oportunidades")summary[key].v="Oportunidades por señales";
+    if(!/^A\d+$/.test(key))continue;
+    if(commercial && ["Oportunidades","Oportunidades por señales"].includes(summary[key].v)){
+      XLSX.utils.sheet_add_aoa(summary,[["Oportunidades (empresas)",commercial.accounts.length]],{origin:key});
+    }else if(summary[key].v==="Oportunidades")summary[key].v="Oportunidades por señales";
   }
+  if(commercial)summary["!cols"]=[{wch:42},{wch:105}];
   XLSX.utils.sheet_add_aoa(summary,counts,{origin:-1});
   if(summary["!autofilter"])summary["!autofilter"]={ref:summary["!ref"]};
 
-  if(prospects.length) addSheet(wb,"Prospección",prospects.map(x=>({
+  if(!commercial && prospects.length) addSheet(wb,"Prospección",prospects.map(x=>({
     Empresa:clientText(x.company),Título:clientText(x.title),"Prioridad de prospección":clientText(x.priority),
     "Confianza territorial":clientText(x.territorial_confidence),"Estado comercial":clientText(x.commercial_status),
     "N.º señales":Number.isInteger(x.signal_count)&&x.signal_count>=0?x.signal_count:"",
@@ -125,6 +250,8 @@ function addCommercialSheets(wb:any, data:ReturnType<typeof clientPortfolio>){
       const company=companyName(x), title=clientText(x.title);
       const facts=arr(x.evidence_bundle).filter(e=>visible(e)&&visible(e.source_item)
         && (e.review_status==="approved" || (e.review_status==null && !x.opportunity_id))
+        && (!commercial || (commercial.index.urls.has(e.source_item.canonical_url)
+          && e.approved!==false && e.source_item.approved!==false))
         && clientText(e.claim) && /^https?:\/\//i.test(clientText(e.source_item.canonical_url)));
       for(const e of facts)evidence.push({
         Empresa:company,Grupo:label,Oportunidad:title,Hecho:clientText(e.claim),
@@ -138,10 +265,10 @@ function addCommercialSheets(wb:any, data:ReturnType<typeof clientPortfolio>){
     addSheet(wb,sheet,records,[32,28,21,65,75,60,78,15]);
   }
   const hasRanking=wb.Sheets.Oportunidades && !emptySheet(wb,"Oportunidades");
-  group(hasRanking?"Cartera formal":"Oportunidades","Formal conocida",formal);
+  group(commercial||hasRanking?"Cartera formal":"Oportunidades","Formal conocida",formal);
   group("Seguimiento","En seguimiento",watch);
   group("Antecedentes","Histórica pendiente de revalidación",history);
-  if(evidence.length)addSheet(wb,"Evidencias",evidence,[32,28,60,85,58,72,16]);
+  if(evidence.length)addSheet(wb,commercial?"Evidencias de cartera":"Evidencias",evidence,[32,28,60,85,58,72,16]);
   if(reviews.length)addSheet(wb,"Revisión comercial",reviews.map(x=>({
     Empresa:clientText(x.company),"Estado comercial":clientText(x.commercial_status),
     "Revisión de señales":clientText(x.review_status),"Señal principal":clientText(x.primary_signal),
@@ -159,14 +286,16 @@ function addCommercialSheets(wb:any, data:ReturnType<typeof clientPortfolio>){
 // workbook must not change the bytes of a subsequent client projection.
 const exportFormats={...XLSX.SSF.get_table()};
 function workbook(envelope:any){
-  const p=obj(envelope.payload), ref=txt(envelope.report_reference), asOf=txt(envelope.as_of);
+  const source=obj(envelope.payload), ref=txt(envelope.report_reference), asOf=txt(envelope.as_of);
+  const unified=Array.isArray(get(source,["portfolio_summary","client_layers","commercial_opportunities"]));
+  const p=unified?commercialProjection(source):source;
   const layers=obj(get(p,["portfolio_summary","client_layers"]));
   if(obj(obj(p.metadata).research_engine).extension_version==="RE1.0.0") {
     const approval=obj(obj(obj(p.metadata).research_engine).approval);
     if(approval.native_release_accepted!==true||approval.production_publication_authorized!==true)
       throw new Error("native_research_engine_acceptance_required");
     // Older accepted native reports keep their exact approved rendering.
-    const append=Array.isArray(layers.prospecting_opportunities)
+    const append=unified || Array.isArray(layers.prospecting_opportunities)
       ? (wb:any)=>addCommercialSheets(wb,clientPortfolio(p)) : undefined;
     const bytes=workbookFromApprovedJson(XLSX,p,append);
     return bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
@@ -187,7 +316,7 @@ function workbook(envelope:any){
     {Campo:"Referencia",Valor:ref},{Campo:"Fecha de corte",Valor:asOf},{Campo:"Título",Valor:txt(obj(p.metadata).report_title||scope.title)},
     {Campo:"Objetivo",Valor:txt(scope.research_objective)},{Campo:"Oferta",Valor:txt(scope.offer)},{Campo:"Geografía",Valor:geography||txt(scope.geographies)},
     {Campo:"Sectores",Valor:txt(scope.sectors)},{Campo:"Oportunidades por señales",Valor:opps.length},{Campo:"Universo empresarial",Valor:universe.length||profiles.length},
-    {Campo:"Fuentes",Valor:sources.length},{Campo:"Conclusión ejecutiva",Valor:txt(executive.conclusion||executive.summary||executive.main_conclusion)},
+    {Campo:unified?"Registros de fuentes aprobadas":"Fuentes",Valor:sources.length},{Campo:"Conclusión ejecutiva",Valor:txt(executive.conclusion||executive.summary||executive.main_conclusion)},
     ...(opps.length?[
       {Campo:"Opportunity Rank",Valor:"0–100, dominado por la señal principal, con aportación decreciente de señales adicionales."},
       {Campo:"Temperature",Valor:"Hot indica mayor urgencia relativa, Warm una ventana próxima y Cold un horizonte distante."},
